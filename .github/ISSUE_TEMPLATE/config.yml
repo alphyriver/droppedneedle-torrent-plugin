@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/alphyriver/droppedneedle-torrent-plugin/security/advisories/new
+    about: Report privately, not as an issue.
+  - name: DroppedNeedle itself
+    url: https://github.com/DroppedNeedle/DroppedNeedle/issues
+    about: Problems not specific to this plugin.

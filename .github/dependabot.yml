@@ -1,0 +1,10 @@
+version: 2
+updates:
+  # The plugin itself is stdlib-only; only the workflow actions have versions.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']
