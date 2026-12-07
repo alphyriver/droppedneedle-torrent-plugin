@@ -7,3 +7,4 @@ pyproject.toml export-ignore
 .gitattributes export-ignore
 SECURITY.md export-ignore
 CONTRIBUTING.md export-ignore
+CHANGELOG.md export-ignore
