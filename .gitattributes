@@ -1,0 +1,7 @@
+# DroppedNeedle installs from GitHub's source archive for the release
+# commit, which leaves these out: the plugin folder gets only what runs.
+.github/ export-ignore
+tests/ export-ignore
+pyproject.toml export-ignore
+.gitignore export-ignore
+.gitattributes export-ignore

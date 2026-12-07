@@ -15,7 +15,9 @@ Version 1.0.0 needs DroppedNeedle v3. For DroppedNeedle v2.13 to v2.15, use vers
 
 ## Install
 
-Install from `https://github.com/alphyriver/droppedneedle-torrent-plugin` in **Settings > Plugins**, or copy this repository into `/app/plugins/prowlarr-qbittorrent`, keeping `plugin.toml` and `plugin.py` at that folder's root.
+In **Settings > Plugins**, paste `https://github.com/alphyriver/droppedneedle-torrent-plugin`, press **Preview**, check the version and commit, then **I trust it, install**. This installs the latest release, pinned to its commit, and **Update** on the plugin card later moves it to the newest release. Settings and plugin data survive an update.
+
+You can also copy `plugin.toml` and `plugin.py` into `/app/plugins/prowlarr-qbittorrent`, but then Update has nothing to follow. Installing from the URL over a hand-copied folder replaces the code and keeps its settings.
 
 Fill in the settings below, then enable the plugin. Installing does not enable it. The host encrypts the API keys and masks them on screen.
 
@@ -38,7 +40,7 @@ Select **Torrents** in source priority. DroppedNeedle's own Prowlarr settings st
 DroppedNeedle's v2 → v3 upgrade carries over the plugin's settings, switched off, and refuses the 0.x code (`written for api_version 1`). After the upgrade:
 
 1. Replace the plugin folder with this version (Settings > Plugins > Update, or copy it in).
-2. Set **Import staging directory**. The setting is now `downloads_dir`, because the v3 host confines imported files to the folder in that exact setting. Use the value the old `staging_path` had (for example `/plugin-staging`). The old value carries over but nothing reads it.
+2. Set **Import staging directory**. The setting is now `downloads_dir`, because the v3 host confines imported files to the folder in that exact setting. Use the value the old `staging_path` had (for example `/plugin-staging`). The old value is not carried into the new key; until you set it, the card shows `Configure downloads_dir`.
 3. Enable the plugin. If its card says an API key is "still encrypted from the fork migration", type that key again.
 
 Downloads that were still running in v2 do not carry over: v3 starts with an empty queue. Their torrents stay in qBittorrent under the old task tags. If you request the same album again, qBittorrent refuses the duplicate torrent. The plugin reports that as the release's fault, so DroppedNeedle moves on to the next release. To reuse such a torrent, remove it from qBittorrent first (its files can stay).
@@ -70,5 +72,9 @@ python -m ruff format --check .
 `DROPPEDNEEDLE_SOURCE` is a v3 checkout. Only `sdk/python/droppedneedle_plugin.py` is used. The tests use fake qBittorrent/Prowlarr/Torznab answers and real files in temporary folders. They cover restart recovery, background staging, concurrent enqueue, ambiguous add failures, failure faults, search filtering, Torznab XML limits, path confinement as the host checks it, staging failure, and seeding preservation. One test also runs the plugin as a real process and talks the JSON-RPC protocol to it, as the server does. None of this replaces a real download and library import.
 
 CI (`.github/workflows/test.yml`) runs the tests and ruff on Python 3.11 against upstream v3.4.0 for every pull request and push to `main`.
+
+## Releasing
+
+Bump `version` in `plugin.toml`, merge, then push a matching tag (`git tag v1.2.3 && git push origin v1.2.3`). `.github/workflows/release.yml` refuses a tag that disagrees with `plugin.toml`, runs the tests, and publishes the GitHub release that DroppedNeedle installs and updates from. `.gitattributes` keeps tests and CI files out of the installed folder.
 
 AGPL-3.0-only; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
