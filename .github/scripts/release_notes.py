@@ -15,22 +15,22 @@ HEADINGS = ["Upgrade notes", "Added", "Changed", "Fixed", "Removed"]
 
 
 def notes(changelog: str, version: str) -> str:
-    sections = re.split(r"^## ", changelog, flags=re.M)
+    sections = re.split(r"^## ", changelog, flags=re.MULTILINE)
     section = next((s for s in sections if s.startswith(f"[{version}] - ")), None)
     if section is None:
         raise ValueError(f"CHANGELOG.md has no '## [{version}] - <date>' section")
     body = section.split("\n", 1)[1]
     # The link references at the end of the file follow the last section.
-    body = re.sub(r"^\[[^\]]+\]: \S+$", "", body, flags=re.M).strip()
+    body = re.sub(r"^\[[^\]]+\]: \S+$", "", body, flags=re.MULTILINE).strip()
     if not body.startswith("Requires DroppedNeedle "):
         raise ValueError(f"{version}: first line must be 'Requires DroppedNeedle ...'")
-    found = re.findall(r"^### (.+)$", body, flags=re.M)
+    found = re.findall(r"^### (.+)$", body, flags=re.MULTILINE)
     unknown = [h for h in found if h not in HEADINGS]
     if unknown or not found:
         raise ValueError(f"{version}: headings must be from {HEADINGS}, got {found}")
     if found != sorted(found, key=HEADINGS.index):
         raise ValueError(f"{version}: headings out of order: {found}")
-    link = re.search(rf"^\[{re.escape(version)}\]: (\S+)$", changelog, flags=re.M)
+    link = re.search(rf"^\[{re.escape(version)}\]: (\S+)$", changelog, flags=re.MULTILINE)
     if link is None:
         raise ValueError(f"{version}: no '[{version}]: <url>' link at the bottom")
     label = "Full changelog" if "/compare/" in link.group(1) else "Commits"
