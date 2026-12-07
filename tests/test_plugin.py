@@ -1,19 +1,38 @@
+import asyncio
 import json
+import logging
+import os
 import shutil
+import subprocess
+import sys
+import tomllib
 from pathlib import Path
-from urllib.parse import parse_qs
+from types import SimpleNamespace
+from urllib.error import URLError
+from urllib.parse import urlsplit
 
-import httpx
-import msgspec
+import droppedneedle_plugin as sdk
 import pytest
-from infrastructure.plugins.adapters import PluginClientAdapter, PluginIndexerAdapter
-from infrastructure.plugins.manifest import load_manifest
-from infrastructure.plugins.protocols import DownloadClientProtocol, IndexerProtocol, PluginContext
+from conftest import PLUGIN_DIR, SDK_DIR
 
 import plugin as p
 
 
+def _form(data):
+    return {key: [value] for key, value in (data or {}).items()}
+
+
+def _query(params):
+    items = params.items() if isinstance(params, dict) else (params or [])
+    out = {}
+    for key, value in items:
+        out.setdefault(key, []).append(str(value))
+    return out
+
+
 class Wire:
+    """qBittorrent, Prowlarr and a Torznab feed, as ``ctx.http`` sees them."""
+
     def __init__(self):
         self.rows = []
         self.adds = 0
@@ -34,27 +53,30 @@ class Wire:
         self.version = "v5.2.0"
         self.qbt_down = False
 
-    def __call__(self, req):
-        if req.url.host == "qbt":
+    def __call__(self, method, url, params, headers, data):
+        parts = urlsplit(url)
+        query = _query(params)
+        reply = sdk.Response
+        if parts.hostname == "qbt":
             if self.qbt_down:
-                raise httpx.ConnectError("connection refused", request=req)
-            assert req.headers["authorization"] == "Bearer qbt-key"
-            if req.url.path.endswith("/app/version"):
-                return httpx.Response(200, text=self.version)
-            if req.url.path.endswith("/torrents/info"):
+                raise URLError("connection refused")
+            assert headers["Authorization"] == "Bearer qbt-key"
+            if parts.path.endswith("/app/version"):
+                return reply(200, {}, self.version.encode(), url)
+            if parts.path.endswith("/torrents/info"):
                 rows = self.rows
-                if req.url.params.get("tag"):
-                    rows = [r for r in rows if req.url.params["tag"] in r["tags"].split(",")]
-                return httpx.Response(200, json=rows)
-            if req.url.path.endswith("/torrents/add"):
+                if query.get("tag"):
+                    rows = [r for r in rows if query["tag"][0] in r["tags"].split(",")]
+                return reply(200, {}, json.dumps(rows).encode(), url)
+            if parts.path.endswith("/torrents/add"):
                 self.adds += 1
-                data = parse_qs(req.content.decode())
-                self.added_urls.append(data["urls"][0])
+                form = _form(data)
+                self.added_urls.append(form["urls"][0])
                 self.rows.append(
                     {
                         "hash": "abc",
-                        "tags": data["tags"][0],
-                        "category": data["category"][0],
+                        "tags": form["tags"][0],
+                        "category": form["category"][0],
                         "state": "downloading",
                         "progress": 0.4,
                         "size": 1000,
@@ -63,84 +85,175 @@ class Wire:
                         "content_path": "/remote/music/Album",
                     }
                 )
-                return httpx.Response(200, text="Ok.")
-            if req.url.path.endswith("/torrents/delete"):
-                self.deletes.append(parse_qs(req.content.decode()))
+                return reply(200, {}, b"Ok.", url)
+            if parts.path.endswith("/torrents/delete"):
+                self.deletes.append(_form(data))
                 self.rows.clear()
-                return httpx.Response(200)
-        if req.url.host == "prowlarr":
-            assert req.headers["x-api-key"] == "prowlarr-key"
-            if req.url.path.endswith("/system/status"):
-                return httpx.Response(200, json={"version": "2.0"})
-            assert req.url.params["categories"] == "3000"
-            return httpx.Response(200, json=self.search_rows)
-        if req.url.host == "torznab":
-            return httpx.Response(200, content=self.xml)
-        raise AssertionError(f"Unexpected endpoint {req.url.host}{req.url.path}")
+                return reply(200, {}, b"", url)
+        if parts.hostname == "prowlarr":
+            assert headers["X-Api-Key"] == "prowlarr-key"
+            if parts.path.endswith("/system/status"):
+                return reply(200, {}, json.dumps({"version": "2.0"}).encode(), url)
+            assert query["categories"] == ["3000"]
+            return reply(200, {}, json.dumps(self.search_rows).encode(), url)
+        if parts.hostname == "torznab":
+            return reply(200, {}, self.xml, url)
+        raise AssertionError(f"Unexpected endpoint {parts.hostname}{parts.path}")
+
+
+class FakeHttp:
+    """The surface of ``droppedneedle_plugin.HttpClient`` the plugin uses."""
+
+    def __init__(self, wire):
+        self._wire = wire
+
+    async def request(
+        self,
+        method,
+        url,
+        *,
+        params=None,
+        headers=None,
+        json=None,
+        data=None,
+        content=None,
+        timeout=30.0,
+    ):
+        return self._wire(method, url, params, headers or {}, data)
+
+    async def get(self, url, **kwargs):
+        return await self.request("GET", url, **kwargs)
+
+    async def post(self, url, **kwargs):
+        return await self.request("POST", url, **kwargs)
 
 
 @pytest.fixture
-async def setup(tmp_path):
+def setup(tmp_path):
     settings = {
         "qbittorrent_url": "http://qbt",
         "qbittorrent_api_key": "qbt-key",
         "prowlarr_url": "http://prowlarr",
         "prowlarr_api_key": "prowlarr-key",
         "downloads_path": str(tmp_path / "downloads"),
-        "staging_path": str(tmp_path / "staging"),
+        "downloads_dir": str(tmp_path / "staging"),
     }
     Path(settings["downloads_path"]).mkdir()
+    Path(settings["downloads_dir"]).mkdir()
     wire = Wire()
-    async with httpx.AsyncClient(transport=httpx.MockTransport(wire)) as http:
 
-        def factory():
-            return p.TorrentPlugin(
-                PluginContext(
-                    plugin_name="prowlarr-qbittorrent", settings=lambda: settings, http=http
-                )
-            )
+    def factory():
+        # Settings are shared, as the helper updates ctx.settings in place.
+        ctx = SimpleNamespace(
+            name="prowlarr-qbittorrent",
+            settings=settings,
+            http=FakeHttp(wire),
+            scoring=sdk.ScoringHelper(),
+            logger=logging.getLogger("prowlarr-qbittorrent"),
+            plugin_dir=PLUGIN_DIR,
+            data_dir=tmp_path / "data",
+        )
+        return p.TorrentPlugin(ctx)
 
-        yield factory, wire, settings
+    return factory, wire, settings
+
+
+def _magnet(task_id="test", job_name=None):
+    return p.EnqueueRequest(
+        task_id=task_id,
+        source=p.SOURCE,
+        job_name=job_name,
+        payload=json.dumps({"magnet_url": "magnet:?xt=urn:btih:abc"}),
+    )
+
+
+async def _wait_staged(instance, handle, polls=200):
+    """Poll as the host does until staging finishes."""
+    for _ in range(polls):
+        status = await instance.get_status(handle)
+        if status.status != "processing":
+            return status
+        await asyncio.sleep(0.01)
+    raise AssertionError("staging never finished")
+
+
+def _roundtrip(handle):
+    """A handle as the host stores and sends it back after a restart."""
+    return sdk._build(sdk.TaskHandle, json.loads(json.dumps(sdk._to_json(handle))))
+
+
+def _assert_confined(paths, downloads_dir):
+    """What the host's landing enforces: each file sits under downloads_dir,
+    with no link anywhere below that folder."""
+    root = Path(downloads_dir)
+    for raw in paths:
+        path = Path(raw)
+        assert path.is_absolute()
+        rel = path.relative_to(root)
+        current = root
+        for part in rel.parts:
+            current = current / part
+            assert not current.is_symlink()
 
 
 def test_manifest():
-    manifest = load_manifest(Path(p.__file__).parent)
-    assert manifest.api_version == 1
-    assert manifest.capabilities == ["download_client", "indexer"]
-    assert {f.key for f in manifest.settings if f.secret} == {
+    manifest = tomllib.loads((PLUGIN_DIR / "plugin.toml").read_text())
+    plugin = manifest["plugin"]
+    assert plugin["api_version"] == 2
+    assert plugin["capabilities"] == ["download_client", "indexer"]
+    assert plugin["entrypoint"] == "plugin:TorrentPlugin"
+    keys = [s["key"] for s in manifest["settings"]]
+    assert len(keys) == len(set(keys))
+    # The host confines landed files to the folder in this exact setting.
+    assert "downloads_dir" in keys
+    assert "staging_path" not in keys
+    assert {s["key"] for s in manifest["settings"] if s.get("secret")} == {
         "qbittorrent_api_key",
         "prowlarr_api_key",
         "torznab_api_key",
     }
+    for setting in manifest["settings"]:
+        assert set(setting) <= {"key", "label", "help", "secret"}
+        assert isinstance(setting["secret"], bool)
+
+
+def test_no_imports_beyond_stdlib_and_helper():
+    """The server's Python ships nothing else: no httpx, no msgspec."""
+    import ast
+
+    tree = ast.parse((PLUGIN_DIR / "plugin.py").read_text())
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names.add(node.module.split(".")[0])
+    allowed = set(sys.stdlib_module_names) | {"droppedneedle_plugin"}
+    assert names <= allowed, names - allowed
 
 
 async def test_wire_lifecycle_restart_and_seeding(setup, tmp_path):
     factory, wire, settings = setup
     instance = factory()
-    assert isinstance(instance, DownloadClientProtocol)
-    assert isinstance(instance, IndexerProtocol)
     assert (await instance.health_check()).status == "ok"
-    indexer = PluginIndexerAdapter(
-        plugin_name="prowlarr-qbittorrent", target=p.SOURCE, instance=instance
-    )
-    results = await indexer.search_album("Artist", "Album")
+    results = await instance.search_album("Artist", "Album")
     assert len(results) == 1
     assert results[0].plugin.quality_tier == "lossless"
-    client = PluginClientAdapter("prowlarr-qbittorrent", instance)
     request = p.EnqueueRequest(
         task_id="task1",
         source=p.SOURCE,
         job_name="droppedneedle-task1-0",
         payload=results[0].plugin.payload,
     )
-    handle = await client.enqueue(request)
+    handle = await instance.enqueue(request)
     assert wire.adds == 1
-    assert (await client.get_status(handle)).status == "downloading"
-    # Fresh plugin + adapter and a serialized handle, without any in-memory token map.
-    client = PluginClientAdapter("prowlarr-qbittorrent", factory())
-    handle = msgspec.json.decode(msgspec.json.encode(handle), type=p.TaskHandle)
-    assert (await client.get_status(handle)).status == "downloading"
-    await client.enqueue(request)
+    assert (await instance.get_status(handle)).status == "downloading"
+    assert (await instance.inspect_materialization(handle)).state == "active"
+    # A fresh process and a serialized handle, without any in-memory token map.
+    instance = factory()
+    handle = _roundtrip(handle)
+    assert (await instance.get_status(handle)).status == "downloading"
+    await instance.enqueue(request)
     assert wire.adds == 1
     album = Path(settings["downloads_path"]) / "Album"
     (album / "Disc 1").mkdir(parents=True)
@@ -149,39 +262,96 @@ async def test_wire_lifecycle_restart_and_seeding(setup, tmp_path):
     for i, source in enumerate(originals):
         source.write_bytes(f"torrent bytes {i}".encode())
     wire.rows[0].update(progress=1.0, state="uploading")
-    assert (await client.get_status(handle)).status == "completed"
-    staged = await client.list_completed_files(handle)
-    assert len(staged) == 2
-    assert all(str(path).startswith(settings["staging_path"]) for path in staged)
-    evidence = await client.inspect_materialization(handle)
-    # The host journal cannot unlink unfingerprinted plugin paths; report none.
-    assert evidence.file_paths == []
-    assert evidence.workspace_path.startswith(str(Path(settings["staging_path"]).resolve()))
-    # Model the upstream importer's move + retag operations.
+    status = await _wait_staged(instance, handle)
+    assert status.status == "completed"
+    assert status.files_completed == 2
+    evidence = await instance.inspect_materialization(handle)
+    assert evidence.state == "completed"
+    assert len(evidence.file_paths) == 2
+    _assert_confined(evidence.file_paths, settings["downloads_dir"])
+    assert not any(path.startswith(settings["downloads_path"]) for path in evidence.file_paths)
+    # The host imports by moving and retagging what it was given.
     library = tmp_path / "library"
     library.mkdir()
-    for i, staged_file in enumerate(staged):
+    for i, staged_file in enumerate(evidence.file_paths):
         dest = library / f"{i}.flac"
         shutil.move(staged_file, dest)
         dest.write_bytes(b"retagged imported music")
-    client = PluginClientAdapter("prowlarr-qbittorrent", factory())
-    assert await client.list_completed_files(handle) == []  # consumed files never recopied
-    assert await client.abort(handle)
-    assert await client.discard_client_artifacts(handle)
+    instance = factory()
+    assert (await instance.get_status(handle)).status == "completed"
+    assert (await instance.inspect_materialization(handle)).file_paths == []  # never recopied
+    assert await instance.abort(handle)
+    assert await instance.discard_client_artifacts(handle)
     assert wire.deletes == []
     assert len(wire.rows) == 1
     assert [path.read_bytes() for path in originals] == [b"torrent bytes 0", b"torrent bytes 1"]
+    assert not any(Path(settings["downloads_dir"]).iterdir())
+
+
+async def test_completed_torrent_is_not_completed_until_staged(setup):
+    factory, wire, settings = setup
+    instance = factory()
+    handle = await instance.enqueue(_magnet())
+    album = Path(settings["downloads_path"]) / "Album"
+    album.mkdir()
+    (album / "01.flac").write_bytes(b"bytes")
+    wire.rows[0].update(progress=1.0, state="uploading")
+    gate = asyncio.Event()
+    original = instance._run_staging
+
+    async def slow(job, sources):
+        await gate.wait()
+        return await original(job, sources)
+
+    instance._run_staging = slow
+    first = await instance.get_status(handle)
+    assert first.status == "processing"
+    assert first.has_active_transfer  # keeps the host's stall timer quiet
+    evidence = await instance.inspect_materialization(handle)
+    assert evidence.state == "active"
+    assert evidence.file_paths == [] and evidence.workspace_path == ""
+    gate.set()
+    assert (await _wait_staged(instance, handle)).status == "completed"
+
+
+async def test_torrent_without_audio_fails_the_release(setup):
+    factory, wire, settings = setup
+    instance = factory()
+    handle = await instance.enqueue(_magnet())
+    album = Path(settings["downloads_path"]) / "Album"
+    album.mkdir()
+    (album / "cover.jpg").write_bytes(b"jpeg")
+    wire.rows[0].update(progress=1.0, state="uploading")
+    status = await instance.get_status(handle)
+    assert status.status == "failed"
+    assert wire.deletes == []
+
+
+async def test_staging_failure_retries_then_reports_local_fault(setup, monkeypatch):
+    factory, wire, settings = setup
+    instance = factory()
+    handle = await instance.enqueue(_magnet())
+    album = Path(settings["downloads_path"]) / "Album"
+    album.mkdir()
+    (album / "01.flac").write_bytes(b"bytes")
+    wire.rows[0].update(progress=1.0, state="uploading")
+
+    def broken(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(p, "_copy_file", broken)
+    with pytest.raises(sdk.DownloadFailure) as failure:
+        for _ in range(500):
+            await instance.get_status(handle)
+            await asyncio.sleep(0.005)
+    assert failure.value.fault == "local"
+    assert not (instance._job_dir(handle) / ".ready.json").exists()
 
 
 async def test_abort_removes_only_incomplete_owned_torrent(setup):
     factory, wire, _ = setup
     instance = factory()
-    request = p.EnqueueRequest(
-        task_id="abc",
-        source=p.SOURCE,
-        payload=json.dumps({"magnet_url": "magnet:?xt=urn:btih:abc"}),
-    )
-    handle = await instance.enqueue(request)
+    handle = await instance.enqueue(_magnet("abc"))
     assert await instance.abort(handle)
     assert wire.deletes == [{"hashes": ["abc"], "deleteFiles": ["true"]}]
     assert await instance.abort(handle)
@@ -222,6 +392,13 @@ async def test_search_filters_and_deduplicates(setup):
     assert results[1].plugin.score <= 0.69
 
 
+async def test_search_results_serialize_for_the_host(setup):
+    factory, _, _ = setup
+    found = await factory().search_album("Artist", "Album")
+    wire_form = sdk._search_results(found)
+    assert json.loads(json.dumps(wire_form))[0]["title"] == "Artist - Album FLAC"
+
+
 async def test_direct_torznab(setup):
     factory, wire, settings = setup
     settings.update(
@@ -254,9 +431,42 @@ async def test_live_settings_validation(setup):
     factory, _, settings = setup
     instance = factory()
     assert instance.is_configured()
-    settings["staging_path"] = str(Path(settings["downloads_path"]) / "nested")
+    settings["downloads_dir"] = str(Path(settings["downloads_path"]) / "nested")
     assert not instance.is_configured()
-    assert (await instance.health_check()).status == "error"
+    health = await instance.health_check()
+    assert health.status == "error"
+    assert "separate" in health.message
+
+
+async def test_missing_downloads_dir_is_named_in_health(setup):
+    factory, _, settings = setup
+    del settings["downloads_dir"]
+    settings["staging_path"] = "/plugin-staging"  # what a v2 install carried over
+    health = await factory().health_check()
+    assert health.status == "error"
+    assert health.message == "Configure downloads_dir"
+
+
+async def test_settings_problem_is_a_local_fault(setup):
+    factory, _, settings = setup
+    instance = factory()
+    settings["qbittorrent_url"] = ""
+    for call in (instance.enqueue(_magnet()), instance.get_status(_handle())):
+        with pytest.raises(sdk.DownloadFailure) as failure:
+            await call
+        assert failure.value.fault == "local"
+
+
+async def test_fork_ciphertext_secret_asks_to_retype(setup):
+    factory, _, settings = setup
+    settings["prowlarr_api_key"] = "gAAAAABfakeciphertext"
+    health = await factory().health_check()
+    assert health.status == "error"
+    assert "type it again" in health.message
+
+
+def _handle(job_name="droppedneedle-test"):
+    return p.TaskHandle(source=p.SOURCE, job_name=job_name)
 
 
 async def test_staging_rejects_symlink_escape(setup, tmp_path):
@@ -267,19 +477,15 @@ async def test_staging_rejects_symlink_escape(setup, tmp_path):
     source = Path(settings["downloads_path"]) / "escape.flac"
     source.symlink_to(outside)
     with pytest.raises(ValueError):
-        instance._stage_files(
-            instance._job_dir(p.TaskHandle(source=p.SOURCE, job_name="droppedneedle-test")),
-            [source],
-        )
+        instance._stage_files(instance._job_dir(_handle()), [source])
     assert outside.read_bytes() == b"private"
 
 
 async def test_staging_rejects_job_symlink(setup, tmp_path):
     factory, _, _ = setup
     instance = factory()
-    handle = p.TaskHandle(source=p.SOURCE, job_name="droppedneedle-test")
+    handle = _handle()
     job = instance._job_dir(handle)
-    job.parent.mkdir()
     job.symlink_to(tmp_path, target_is_directory=True)
     with pytest.raises(ValueError):
         await instance.discard_client_artifacts(handle)
@@ -287,7 +493,7 @@ async def test_staging_rejects_job_symlink(setup, tmp_path):
 
 async def test_enqueue_rejects_multiple_urls_in_one_value(setup):
     factory, wire, _ = setup
-    with pytest.raises(ValueError):
+    with pytest.raises(sdk.DownloadFailure) as failure:
         await factory().enqueue(
             p.EnqueueRequest(
                 task_id="test",
@@ -295,6 +501,7 @@ async def test_enqueue_rejects_multiple_urls_in_one_value(setup):
                 payload=json.dumps({"download_url": "http://x/a\nhttp://x/b"}),
             )
         )
+    assert failure.value.fault == "source"
     assert wire.adds == 0
 
 
@@ -304,50 +511,16 @@ async def test_health_rejects_old_qbittorrent(setup):
     assert (await factory().health_check()).status == "error"
 
 
-async def test_real_host_loads_disabled_then_activates_both_capabilities(
-    setup, tmp_path, monkeypatch
-):
-    from types import SimpleNamespace
-
-    from infrastructure.plugins.host import PluginHost
-
-    factory, _, settings = setup
-    instance = factory()
-    root = tmp_path / "plugins"
-    dest = root / "prowlarr-qbittorrent"
-    dest.mkdir(parents=True)
-    for name in ("plugin.py", "plugin.toml"):
-        shutil.copyfile(Path(p.__file__).parent / name, dest / name)
-    config = SimpleNamespace(enabled=False, settings=settings)
-    prefs = SimpleNamespace(get_plugin_config=lambda name: config)
-    monkeypatch.setattr(
-        PluginHost, "_plugin_http_client", staticmethod(lambda name: instance.ctx.http)
-    )
-    host = PluginHost(plugins_dir=root, preferences_service=prefs)
-    host.load_all()
-    assert host.get("prowlarr-qbittorrent").instance is None
-    config.enabled = True
-    host.load_all()
-    loaded = host.get("prowlarr-qbittorrent")
-    assert loaded.error is None
-    assert loaded.active_capabilities == ["download_client", "indexer"]
-    assert (await loaded.instance.health_check()).status == "ok"
-
-
 @pytest.mark.parametrize("state", ["moving", "checkingUP", "checkingResumeData"])
 async def test_completed_torrent_not_imported_during_move_or_check(setup, state):
     factory, wire, _settings = setup
     instance = factory()
-    handle = await instance.enqueue(
-        p.EnqueueRequest(
-            task_id="test",
-            source=p.SOURCE,
-            payload=json.dumps({"magnet_url": "magnet:?xt=urn:btih:abc"}),
-        )
-    )
+    handle = await instance.enqueue(_magnet())
     wire.rows[0].update(progress=1.0, state=state)
-    assert (await instance.get_status(handle)).status == "processing"
-    assert await instance.list_completed_files(handle) == []
+    status = await instance.get_status(handle)
+    assert status.status == "processing"
+    assert not instance._staging  # no copy while qBittorrent is still moving/checking
+    assert (await instance.inspect_materialization(handle)).file_paths == []
     assert await instance.abort(handle)
     assert wire.deletes == []
 
@@ -365,8 +538,7 @@ async def test_failed_copy_is_not_published_and_can_retry(setup, monkeypatch):
     instance = factory()
     source = Path(settings["downloads_path"]) / "track.flac"
     source.write_bytes(b"unchanged")
-    handle = p.TaskHandle(source=p.SOURCE, job_name="droppedneedle-test")
-    job = instance._job_dir(handle)
+    job = instance._job_dir(_handle())
     original = p._copy_file
 
     def broken(*args):
@@ -382,22 +554,16 @@ async def test_failed_copy_is_not_published_and_can_retry(setup, monkeypatch):
 
 
 def test_quality_tiers_are_host_keys():
-    from services.native.quality_tiers import TIER_KEYS
-
-    assert p._quality("Artist Album MP3 320", []) in TIER_KEYS
+    # PLUGINS.md: lossless, mp3_320, mp3_256, mp3_192, low, or "".
+    tiers = {"lossless", "mp3_320", "mp3_256", "mp3_192", "low", ""}
+    assert p._quality("Artist Album MP3 320", []) in tiers
     assert p._quality("Artist Album", [3040]) == "lossless"
 
 
 async def test_concurrent_enqueue_adds_once(setup):
-    import asyncio
-
     factory, wire, _ = setup
     instance = factory()
-    request = p.EnqueueRequest(
-        task_id="test",
-        source=p.SOURCE,
-        payload=json.dumps({"magnet_url": "magnet:?xt=urn:btih:abc"}),
-    )
+    request = _magnet()
     handles = await asyncio.gather(instance.enqueue(request), instance.enqueue(request))
     assert wire.adds == 1
     assert handles[0].job_name == handles[1].job_name
@@ -412,7 +578,7 @@ async def test_ambiguous_add_error_does_not_submit_fallback(setup, monkeypatch):
         raise p.QbittorrentApiError("ambiguous timeout")
 
     monkeypatch.setattr(p.QbittorrentClient, "add_torrent", failed_add)
-    with pytest.raises(p.QbittorrentApiError):
+    with pytest.raises(sdk.DownloadFailure) as failure:
         await factory().enqueue(
             p.EnqueueRequest(
                 task_id="test",
@@ -425,7 +591,20 @@ async def test_ambiguous_add_error_does_not_submit_fallback(setup, monkeypatch):
                 ),
             )
         )
+    assert failure.value.fault == "local"
     assert len(calls) == 1
+
+
+async def test_rejected_torrent_blames_the_release(setup, monkeypatch):
+    factory, _, _ = setup
+
+    async def rejected(self, **kwargs):
+        raise p.QbittorrentApiError("qBittorrent rejected the torrent", fault="source")
+
+    monkeypatch.setattr(p.QbittorrentClient, "add_torrent", rejected)
+    with pytest.raises(sdk.DownloadFailure) as failure:
+        await factory().enqueue(_magnet())
+    assert failure.value.fault == "source"
 
 
 async def test_add_timeout_recovers_tagged_torrent(setup, monkeypatch):
@@ -438,113 +617,16 @@ async def test_add_timeout_recovers_tagged_torrent(setup, monkeypatch):
 
     monkeypatch.setattr(p.QbittorrentClient, "add_torrent", timed_out_after_accept)
     instance = factory()
-    handle = await instance.enqueue(
-        p.EnqueueRequest(
-            task_id="test",
-            source=p.SOURCE,
-            payload=json.dumps({"magnet_url": "magnet:?xt=urn:btih:abc"}),
-        )
-    )
+    handle = await instance.enqueue(_magnet())
     assert (await instance.get_status(handle)).status == "downloading"
     assert wire.adds == 1
-
-
-class _NoBundles:
-    async def get_library_management_import_bundle(self, bundle_id):
-        return None
-
-    async def list_acquisition_import_bundles_for_download_task(self, task_id):
-        return []
-
-
-async def _journal(tmp_path, client, handle, task_id):
-    import sqlite3
-    import threading
-
-    from infrastructure.persistence.download_store import DownloadStore
-    from services.native.acquisition_cleanup_service import AcquisitionCleanupService
-
-    db = tmp_path / "library.db"
-    store = DownloadStore(db, threading.Lock())
-    connection = sqlite3.connect(db)
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS auth_users (id TEXT PRIMARY KEY, username TEXT, role TEXT)"
-    )
-    connection.commit()
-    connection.close()
-    attempt = await store.create_download_attempt(
-        task_id=task_id,
-        source=p.SOURCE,
-        candidate_index=0,
-        job_name=handle.job_name,
-        handle=handle,
-        now=1.0,
-    )
-    await store.schedule_download_attempt_cleanup(
-        attempt.id, disposition="discard", publisher_bundle_ids=[], now=2.0
-    )
-    service = AcquisitionCleanupService(
-        store, _NoBundles(), lambda source: client, lambda: tmp_path, clock=lambda: 10.0
-    )
-    await service.run_once("worker")
-    return await store.get_download_attempt(attempt.id)
-
-
-async def test_real_cleanup_journal_completes_after_import(setup, tmp_path):
-    factory, wire, settings = setup
-    client = PluginClientAdapter("prowlarr-qbittorrent", factory())
-    task_id = "a" * 32
-    handle = await client.enqueue(
-        p.EnqueueRequest(
-            task_id=task_id,
-            source=p.SOURCE,
-            job_name=f"droppedneedle-{task_id}-0",
-            payload=json.dumps({"magnet_url": "magnet:?xt=urn:btih:abc"}),
-        )
-    )
-    original = Path(settings["downloads_path"]) / "Album" / "01.flac"
-    original.parent.mkdir()
-    original.write_bytes(b"torrent bytes")
-    wire.rows[0].update(progress=1.0, state="uploading")
-    library = tmp_path / "library"
-    library.mkdir()
-    for staged in await client.list_completed_files(handle):
-        shutil.move(staged, library / staged.name)
-    attempt = await _journal(tmp_path, client, handle, task_id)
-    assert (attempt.state, attempt.error_code) == ("complete", None)
-    assert not any(Path(settings["staging_path"]).iterdir())
-    assert wire.deletes == []
-    assert original.read_bytes() == b"torrent bytes"
-
-
-async def test_real_cleanup_journal_removes_failed_incomplete_torrent(setup, tmp_path):
-    factory, wire, _ = setup
-    client = PluginClientAdapter("prowlarr-qbittorrent", factory())
-    task_id = "b" * 32
-    handle = await client.enqueue(
-        p.EnqueueRequest(
-            task_id=task_id,
-            source=p.SOURCE,
-            job_name=f"droppedneedle-{task_id}-0",
-            payload=json.dumps({"magnet_url": "magnet:?xt=urn:btih:abc"}),
-        )
-    )
-    attempt = await _journal(tmp_path, client, handle, task_id)
-    assert attempt.state == "complete"
-    assert wire.deletes == [{"hashes": ["abc"], "deleteFiles": ["true"]}]
 
 
 async def test_qbittorrent_outage_does_not_fail_polling(setup, monkeypatch):
     factory, wire, _ = setup
     monkeypatch.setattr(p.asyncio, "sleep", _no_sleep)
     instance = factory()
-    handle = await instance.enqueue(
-        p.EnqueueRequest(
-            task_id="test",
-            source=p.SOURCE,
-            payload=json.dumps({"magnet_url": "magnet:?xt=urn:btih:abc"}),
-        )
-    )
+    handle = await instance.enqueue(_magnet())
     before = await instance.get_status(handle)
     assert before.has_active_transfer
     wire.qbt_down = True
@@ -557,13 +639,14 @@ async def test_qbittorrent_outage_does_not_fail_polling(setup, monkeypatch):
     assert (await instance.get_status(handle)).has_active_transfer
 
 
-async def test_rejected_api_key_still_fails_polling(setup):
+async def test_rejected_api_key_fails_polling_as_local(setup):
     factory, _, _ = setup
     instance = factory()
     instance._validate()
     instance._client._request = _auth_rejected
-    with pytest.raises(p.QbittorrentApiError):
-        await instance.get_status(p.TaskHandle(source=p.SOURCE, job_name="droppedneedle-x"))
+    with pytest.raises(sdk.DownloadFailure) as failure:
+        await instance.get_status(_handle("droppedneedle-x"))
+    assert failure.value.fault == "local"
 
 
 async def _no_sleep(_):
@@ -592,21 +675,16 @@ async def test_prowlarr_proxied_magnet_becomes_download_url(setup):
 async def test_staged_files_survive_torrent_removal(setup):
     factory, wire, settings = setup
     instance = factory()
-    handle = await instance.enqueue(
-        p.EnqueueRequest(
-            task_id="test",
-            source=p.SOURCE,
-            payload=json.dumps({"magnet_url": "magnet:?xt=urn:btih:abc"}),
-        )
-    )
+    handle = await instance.enqueue(_magnet())
     album = Path(settings["downloads_path"]) / "Album"
     album.mkdir()
     (album / "01.flac").write_bytes(b"bytes")
     wire.rows[0].update(progress=1.0, state="uploading")
-    assert len(await instance.list_completed_files(handle)) == 1
+    assert (await _wait_staged(instance, handle)).status == "completed"
     wire.rows.clear()  # e.g. a qBittorrent share-ratio limit removed it
-    staged = await instance.list_completed_files(handle)
-    assert [path.read_bytes() for path in staged] == [b"bytes"]
+    assert (await instance.get_status(handle)).status == "completed"
+    evidence = await instance.inspect_materialization(handle)
+    assert [Path(path).read_bytes() for path in evidence.file_paths] == [b"bytes"]
 
 
 async def test_indexer_key_never_stored_in_payload(setup):
@@ -624,8 +702,9 @@ async def test_indexer_key_never_stored_in_payload(setup):
 async def test_indexer_key_not_sent_to_foreign_host(setup):
     factory, wire, _ = setup
     payload = json.dumps({"download_url": f"http://evil/grab?apikey={p._KEY_PLACEHOLDER}"})
-    with pytest.raises(ValueError):
+    with pytest.raises(sdk.DownloadFailure) as failure:
         await factory().enqueue(p.EnqueueRequest(task_id="test", source=p.SOURCE, payload=payload))
+    assert failure.value.fault == "source"
     assert wire.adds == 0
 
 
@@ -635,3 +714,93 @@ def test_copy_file_preserves_bytes(tmp_path):
     with source.open("rb") as src, target.open("wb") as dst:
         p._copy_file(src, dst)
     assert target.read_bytes() == source.read_bytes()
+
+
+class _Host:
+    """Speaks the plugin protocol to a real plugin process, as the server does."""
+
+    def __init__(self, cwd):
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONPATH": os.pathsep.join([str(SDK_DIR), str(PLUGIN_DIR)]),
+        }
+        self.proc = subprocess.Popen(
+            [sys.executable, "-m", "droppedneedle_plugin", "plugin:TorrentPlugin"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=cwd,
+            env=env,
+        )
+        self.next_id = 0
+
+    def call(self, method, params=None):
+        self.next_id += 1
+        message = {"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params or {}}
+        self.proc.stdin.write((json.dumps(message) + "\n").encode())
+        self.proc.stdin.flush()
+        answer = json.loads(self.proc.stdout.readline())
+        assert answer["id"] == self.next_id
+        return answer
+
+    def close(self):
+        self.call("shutdown")
+        self.proc.stdin.close()
+        assert self.proc.wait(timeout=10) == 0
+
+
+def test_runs_under_the_real_helper(tmp_path):
+    manifest = tomllib.loads((PLUGIN_DIR / "plugin.toml").read_text())["plugin"]
+    downloads, staging = tmp_path / "downloads", tmp_path / "staging"
+    downloads.mkdir()
+    staging.mkdir()
+    host = _Host(tmp_path)
+    try:
+        init = host.call(
+            "initialize",
+            {
+                "protocol_version": 1,
+                "host": {"name": "droppedneedle", "version": "3.4.0"},
+                "plugin": {
+                    "name": manifest["name"],
+                    "version": manifest["version"],
+                    "api_version": manifest["api_version"],
+                    "entrypoint": manifest["entrypoint"],
+                    "capabilities": manifest["capabilities"],
+                },
+                "settings": {
+                    # Port 9 (discard) on loopback: nothing answers.
+                    "qbittorrent_url": "http://127.0.0.1:9",
+                    "qbittorrent_api_key": "qbt-key",
+                    "prowlarr_url": "http://127.0.0.1:9",
+                    "prowlarr_api_key": "prowlarr-key",
+                    "downloads_path": str(downloads),
+                    "downloads_dir": str(staging),
+                },
+                "plugin_dir": str(PLUGIN_DIR),
+                "data_dir": str(tmp_path),
+            },
+        )
+        assert init["result"] == {
+            "protocol_version": 1,
+            "capabilities": ["download_client", "indexer"],
+        }
+        health = host.call("plugin.health")["result"]
+        assert health["configured"] is True
+        assert health["status"] == "error"  # qBittorrent is unreachable
+        assert "qbt-key" not in json.dumps(health)
+        bad = host.call(
+            "download_client.enqueue",
+            {"task_id": "t", "source": p.SOURCE, "files": [], "payload": "{}", "job_name": None},
+        )
+        assert bad["error"]["data"] == {"fault": "source"}
+        polled = host.call(
+            "download_client.status",
+            {"handle": {"source": p.SOURCE, "job_name": "droppedneedle-t"}},
+        )
+        # qBittorrent down while polling: no failure, no active transfer.
+        assert polled["result"]["status"] == "queued"
+        assert polled["result"]["has_active_transfer"] is False
+    finally:
+        host.close()
+    assert b"qbt-key" not in host.proc.stderr.read()

@@ -1,12 +1,13 @@
 [plugin]
 name = "prowlarr-qbittorrent"
 display_name = "Torrents (Prowlarr / qBittorrent)"
-version = "0.2.0"
-api_version = 1
+version = "1.0.0"
+api_version = 2
 entrypoint = "plugin:TorrentPlugin"
 capabilities = ["download_client", "indexer"]
 description = "Prowlarr or Torznab search with qBittorrent downloads and seeding-safe import copies."
 author = "alphyriver"
+homepage = "https://github.com/alphyriver/droppedneedle-torrent-plugin"
 
 [[capability]]
 id = "download_client"
@@ -36,9 +37,9 @@ help = "Absolute path inside DroppedNeedle mapping the qBittorrent category save
 secret = false
 
 [[settings]]
-key = "staging_path"
+key = "downloads_dir"
 label = "Import staging directory"
-help = "Dedicated absolute writable directory, separate from downloads and the music library. Copies use additional disk space."
+help = "Dedicated absolute writable directory, separate from the torrent downloads mount and the music library. Finished torrents are copied here and imported from here; copies use additional disk space."
 secret = false
 
 [[settings]]

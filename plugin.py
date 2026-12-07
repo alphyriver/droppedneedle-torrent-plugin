@@ -1,40 +1,83 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""DroppedNeedle v1 torrent source. Adapted from the fork at 51d8565d (NOTICE)."""
+"""DroppedNeedle v3 torrent source (plugin API 2). Adapted from the fork at 51d8565d (NOTICE).
+
+The plugin runs as its own process. It has only the standard library and the
+``droppedneedle_plugin`` helper the server ships: no httpx, no msgspec, no
+server internals.
+"""
 
 import asyncio
+import dataclasses
 import errno
 import hashlib
+import http.client
 import json
 import logging
 import os
 import re
 import shutil
 import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
-import httpx
-import msgspec
-from infrastructure.plugins.protocols import (
+from droppedneedle_plugin import (
+    DownloadFailure,
     DownloadMaterialization,
     DownloadTaskStatus,
     EnqueueRequest,
     IndexerResult,
-    MountDiagnosis,
-    PluginScoringHelper,
     PluginSearchResult,
+    ServiceStatus,
     TaskHandle,
 )
-from models.common import ServiceStatus
 
 SOURCE = "plugin:prowlarr-qbittorrent"
 # Indexer API keys embedded in grab links are replaced by this marker in the stored
 # payload (search candidates are returned to browsers) and restored at enqueue.
 _KEY_PLACEHOLDER = "DROPPEDNEEDLE_INDEXER_KEY"
+# What a request through ``ctx.http`` raises when it never gets an answer: urllib's
+# URLError, timeouts and resets are OSErrors; a garbled answer is an HTTPException.
+_TRANSPORT_ERRORS = (OSError, http.client.HTTPException)
+
+logger = logging.getLogger(__name__)
 
 
-class QbtTorrentInfo(msgspec.Struct, kw_only=True):
+def _camel(name: str) -> str:
+    head, *rest = name.split("_")
+    return head + "".join(part.title() for part in rest)
+
+
+def _convert(cls, data: Any, *, camel: bool = False):
+    """Build a dataclass from one JSON object, loosely: unknown keys are ignored,
+    numbers given as strings are read, and a field whose default is None keeps
+    None (an unknown count stays unknown)."""
+    if not isinstance(data, dict):
+        return cls()
+    values = {}
+    for item in dataclasses.fields(cls):
+        key = _camel(item.name) if camel else item.name
+        if key not in data:
+            continue
+        value, default = data[key], item.default
+        if default is None:
+            values[item.name] = _number(value)
+        elif isinstance(default, bool):
+            values[item.name] = bool(value)
+        elif isinstance(default, int):
+            values[item.name] = _number(value, default)
+        elif isinstance(default, float):
+            values[item.name] = _decimal(value, default)
+        elif isinstance(default, str):
+            values[item.name] = "" if value is None else str(value)
+        else:
+            values[item.name] = value
+    return cls(**values)
+
+
+@dataclass
+class QbtTorrentInfo:
     """One row from ``GET /api/v2/torrents/info``. ``content_path`` is the absolute
     path (in qBittorrent's namespace) of the torrent's root file/folder; ``save_path``
     is the category/save dir - the remap-prefix onto DroppedNeedle's mount."""
@@ -53,19 +96,11 @@ class QbtTorrentInfo(msgspec.Struct, kw_only=True):
     save_path: str = ""
 
 
-class QbtTorrentFile(msgspec.Struct, kw_only=True):
-    """One row from ``GET /api/v2/torrents/files`` - ``name`` is the path relative
-    to the save dir."""
-
-    name: str = ""
-    size: int = 0
-    progress: float = 0.0
-
-
-class ProwlarrSearchResult(msgspec.Struct, kw_only=True, rename="camel"):
-    """One release row from ``GET /api/v1/search``. ``protocol`` discriminates
-    ``usenet`` vs ``torrent``. ``download_url`` is Prowlarr's proxied grab link
-    (works for both protocols); torrents may also carry ``magnet_url``."""
+@dataclass
+class ProwlarrSearchResult:
+    """One release row from ``GET /api/v1/search`` (camelCase on the wire).
+    ``protocol`` discriminates ``usenet`` vs ``torrent``. ``download_url`` is
+    Prowlarr's proxied grab link; torrents may also carry ``magnet_url``."""
 
     guid: str = ""
     title: str = ""
@@ -76,31 +111,27 @@ class ProwlarrSearchResult(msgspec.Struct, kw_only=True, rename="camel"):
     download_url: str = ""
     magnet_url: str = ""
     info_hash: str = ""
-    categories: list["ProwlarrCategory"] = []
+    categories: list = field(default_factory=list)
     seeders: int | None = None
     leechers: int | None = None
     grabs: int | None = None
     files: int | None = None
     publish_date: str = ""
 
-
-class ProwlarrCategory(msgspec.Struct, kw_only=True, rename="camel"):
-    id: int = 0
-    name: str = ""
-
-
-class ProwlarrIndexerInfo(msgspec.Struct, kw_only=True, rename="camel"):
-    """One row from ``GET /api/v1/indexer`` (the Test-connection summary)."""
-
-    id: int = 0
-    name: str = ""
-    enable: bool = True
-    protocol: str = ""
+    @property
+    def category_ids(self) -> list[int]:
+        return [_number(c.get("id"), 0) for c in self.categories or [] if isinstance(c, dict)]
 
 
-class ProwlarrSystemStatus(msgspec.Struct, kw_only=True, rename="camel"):
+@dataclass
+class ProwlarrSystemStatus:
     version: str = ""
     app_name: str = ""
+
+
+class ConfigError(ValueError):
+    """A settings problem. Its message names the setting and never a value, so
+    health checks may show it to the admin."""
 
 
 class ExternalServiceError(RuntimeError):
@@ -109,21 +140,25 @@ class ExternalServiceError(RuntimeError):
         self.details = details
 
 
-logger = logging.getLogger(__name__)
-
-
 class QbittorrentApiError(ExternalServiceError):
-    """Transport/HTTP/qBittorrent error. Mapped to HTTP 503 by the registered handler."""
+    """Transport/HTTP/qBittorrent error.
 
-    def __init__(self, message: str, details: Any = None, *, auth: bool = False) -> None:
+    ``fault`` follows the host's download-failure contract: qBittorrent is this
+    installation's own client, so its outages and auth failures are ``local``;
+    only a torrent qBittorrent itself rejects is the release's (``source``)."""
+
+    def __init__(
+        self, message: str, details: Any = None, *, auth: bool = False, fault: str = "local"
+    ) -> None:
         super().__init__(message, details)
         self.auth = auth
+        self.fault = fault
 
 
 class QbittorrentClient:
     def __init__(
         self,
-        http: httpx.AsyncClient,
+        http,
         base_url: str,
         api_key: str,
         *,
@@ -147,11 +182,11 @@ class QbittorrentClient:
         timeout: float,
         retry: bool = True,
         **kwargs: Any,
-    ) -> httpx.Response:
+    ):
         """Send a Bearer-authenticated request; retry transient failures."""
         attempts = self._max_attempts if retry else 1
-        last_exc: httpx.HTTPError | None = None
-        resp: httpx.Response | None = None
+        last_exc: BaseException | None = None
+        resp = None
         for attempt in range(attempts):
             if attempt:
                 await asyncio.sleep(self._retry_backoff * (2 ** (attempt - 1)))
@@ -163,7 +198,7 @@ class QbittorrentClient:
                     headers={"Authorization": f"Bearer {self._api_key}"},
                     **kwargs,
                 )
-            except httpx.HTTPError as exc:
+            except _TRANSPORT_ERRORS as exc:
                 last_exc, resp = exc, None
                 continue
             if resp.status_code in (401, 403):
@@ -201,12 +236,14 @@ class QbittorrentClient:
             data["tags"] = tag
         resp = await self._request("POST", "torrents/add", data=data, timeout=timeout, retry=False)
         if resp.status_code == 415:
-            raise QbittorrentApiError("qBittorrent rejected the torrent (invalid)")
+            raise QbittorrentApiError("qBittorrent rejected the torrent (invalid)", fault="source")
         if resp.text.strip().lower().startswith("fails"):
-            raise QbittorrentApiError("qBittorrent rejected the torrent")
+            raise QbittorrentApiError("qBittorrent rejected the torrent", fault="source")
         if resp.status_code >= 400:
             raise QbittorrentApiError(
-                f"qBittorrent add returned HTTP {resp.status_code}", details=resp.text[:200]
+                f"qBittorrent add returned HTTP {resp.status_code}",
+                details=resp.text[:200],
+                fault="unknown",
             )
 
     async def torrents_info(
@@ -235,27 +272,7 @@ class QbittorrentClient:
             raise QbittorrentApiError("qBittorrent returned non-JSON") from exc
         if not isinstance(data, list):
             return []
-        return msgspec.convert(data, type=list[QbtTorrentInfo], strict=False)
-
-    async def torrent_files(
-        self, torrent_hash: str, *, timeout: float = 30.0
-    ) -> list[QbtTorrentFile]:
-        resp = await self._request(
-            "GET", "torrents/files", params={"hash": torrent_hash}, timeout=timeout
-        )
-        if resp.status_code == 404:
-            return []
-        if resp.status_code >= 400:
-            raise QbittorrentApiError(
-                f"qBittorrent files returned HTTP {resp.status_code}", details=resp.text[:200]
-            )
-        try:
-            data = resp.json()
-        except ValueError as exc:
-            raise QbittorrentApiError("qBittorrent returned non-JSON") from exc
-        if not isinstance(data, list):
-            return []
-        return msgspec.convert(data, type=list[QbtTorrentFile], strict=False)
+        return [_convert(QbtTorrentInfo, row) for row in data]
 
     async def delete_torrents(
         self, hashes: str, *, delete_files: bool, timeout: float = 30.0
@@ -271,7 +288,7 @@ class QbittorrentClient:
 
 
 class ProwlarrApiError(ExternalServiceError):
-    """Transport/HTTP/Prowlarr error. Mapped to HTTP 503 by the registered handler."""
+    """Transport/HTTP/Prowlarr error."""
 
     def __init__(self, message: str, details: Any = None, *, auth: bool = False) -> None:
         super().__init__(message, details)
@@ -281,7 +298,7 @@ class ProwlarrApiError(ExternalServiceError):
 class ProwlarrClient:
     def __init__(
         self,
-        http: httpx.AsyncClient,
+        http,
         base_url: str,
         api_key: str,
         *,
@@ -306,13 +323,7 @@ class ProwlarrClient:
 
     async def system_status(self, *, timeout: float = 15.0) -> ProwlarrSystemStatus:
         data = await self._get_json("system/status", timeout=timeout)
-        return msgspec.convert(data, type=ProwlarrSystemStatus, strict=False)
-
-    async def indexers(self, *, timeout: float = 15.0) -> list[ProwlarrIndexerInfo]:
-        data = await self._get_json("indexer", timeout=timeout)
-        if not isinstance(data, list):
-            return []
-        return msgspec.convert(data, type=list[ProwlarrIndexerInfo], strict=False)
+        return _convert(ProwlarrSystemStatus, data, camel=True)
 
     async def search(
         self,
@@ -334,7 +345,7 @@ class ProwlarrClient:
         data = await self._get_json("search", params=params, timeout=timeout)
         if not isinstance(data, list):
             return []
-        return msgspec.convert(data, type=list[ProwlarrSearchResult], strict=False)
+        return [_convert(ProwlarrSearchResult, row, camel=True) for row in data]
 
     async def _get_json(
         self,
@@ -344,8 +355,8 @@ class ProwlarrClient:
         timeout: float,
     ) -> Any:
         url = self._url(path)
-        last_exc: httpx.HTTPError | None = None
-        resp: httpx.Response | None = None
+        last_exc: BaseException | None = None
+        resp = None
         for attempt in range(self._max_attempts):
             if attempt:
                 await asyncio.sleep(self._retry_backoff * (2 ** (attempt - 1)))
@@ -353,7 +364,7 @@ class ProwlarrClient:
                 resp = await self._http.get(
                     url, params=params, headers=self._headers(), timeout=timeout
                 )
-            except httpx.HTTPError as exc:
+            except _TRANSPORT_ERRORS as exc:
                 last_exc, resp = exc, None
                 continue
             if resp.status_code < 500:
@@ -372,7 +383,7 @@ class ProwlarrClient:
             raise ProwlarrApiError("Prowlarr returned non-JSON") from exc
 
 
-# Mirror of library_manager._AUDIO_SUFFIXES (kept local for layering, like SABnzbd's).
+# Mirror of the host's audio suffixes.
 _AUDIO_SUFFIXES = {".flac", ".mp3", ".m4a", ".m4b", ".mp4", ".ogg", ".oga", ".opus", ".wav"}
 
 _FAILED_STATES = {"error", "missingfiles"}
@@ -388,11 +399,12 @@ _SEEDING_STATES = {"uploading", "stalledup", "queuedup", "pausedup", "stoppedup"
 # failed (magnet resolution can take a few seconds before the row appears).
 _ADD_CORRELATE_ATTEMPTS = 10
 _ADD_CORRELATE_DELAY = 1.0
+# Staging copies that fail this many polls in a row give the download up as a local
+# problem (full disk, unwritable folder) instead of retrying forever.
+_STAGING_ATTEMPTS = 3
 
 
 class QbittorrentDownloadClient:
-    _DIAGNOSIS_SAMPLE = 3
-
     def __init__(
         self,
         client: QbittorrentClient,
@@ -407,14 +419,6 @@ class QbittorrentDownloadClient:
         self._api_key = api_key
         self._mount = Path(downloads_mount)
         self._category = category
-
-    @property
-    def client_name(self) -> str:
-        return SOURCE
-
-    @property
-    def supported_sources(self) -> frozenset[str]:
-        return frozenset({SOURCE})
 
     def is_configured(self) -> bool:
         return bool(self._url and self._api_key)
@@ -442,44 +446,35 @@ class QbittorrentDownloadClient:
         urls = [url for url in urls if url]
         if not urls:
             raise QbittorrentApiError(
-                "enqueue requires a magnet_uri or torrent_url for the torrent source"
+                "enqueue requires a magnet_uri or torrent_url for the torrent source",
+                fault="source",
             )
         correlation_id = request.job_name or f"droppedneedle-{request.task_id}"
-        existing = await self._recover(request, correlation_id)
+        existing = await self._recover(correlation_id)
         if existing is not None:
-            return self._handle(existing, correlation_id)
+            return self._handle(correlation_id)
 
-        last_error: QbittorrentApiError | None = None
         for url in dict.fromkeys(urls):
             try:
                 await self._client.add_torrent(
                     urls=url, category=self._category, tag=correlation_id
                 )
-            except QbittorrentApiError as exc:
-                last_error = exc
-                existing = await self._recover(request, correlation_id)
+            except QbittorrentApiError:
+                existing = await self._recover(correlation_id)
                 if existing is not None:
-                    return self._handle(existing, correlation_id)
+                    return self._handle(correlation_id)
                 # A timeout can mean the add succeeded. Do not submit a second URL.
                 raise
             for _ in range(_ADD_CORRELATE_ATTEMPTS):
-                existing = await self._recover(request, correlation_id)
+                existing = await self._recover(correlation_id)
                 if existing is not None:
-                    return self._handle(existing, correlation_id)
+                    return self._handle(correlation_id)
                 await asyncio.sleep(_ADD_CORRELATE_DELAY)
             raise QbittorrentApiError(
-                "Torrent metadata is not visible yet; retry the task to recover by tag"
+                "Torrent metadata is not visible yet; retry the task to recover by tag",
+                fault="unknown",
             )
-        if last_error is not None:
-            raise last_error
         raise QbittorrentApiError("qBittorrent accepted the add but no torrent appeared")
-
-    async def get_status(self, handle: TaskHandle) -> DownloadTaskStatus:
-        info = await self._find(handle)
-        if info is None:
-            # Not visible yet (just-added) or removed out-of-band.
-            return DownloadTaskStatus(task_id="", status="queued", matched_transfers=0)
-        return _map_status(info)
 
     async def abort(self, handle: TaskHandle) -> bool:
         """Stop an active torrent and remove only client-owned incomplete data.
@@ -491,99 +486,18 @@ class QbittorrentDownloadClient:
         would wedge the cleanup journal in a retry loop."""
         return await self._remove_unless_seeding(handle, action="abort")
 
-    async def inspect_materialization(self, handle: TaskHandle) -> DownloadMaterialization:
-        """Resolve current torrent state and the local content path.
-
-        Every return goes through ``_materialization``, which structurally cannot
-        report ``file_paths`` - see its docstring for why that matters."""
-        info = await self._find(handle)
-        healthy = await self.downloads_mount_healthy()
-        if info is None:
-            return self._materialization(state="missing", mount_healthy=healthy)
-        state = info.state.lower()
-        if state in _FAILED_STATES:
-            resolved = "failed"
-        elif info.progress >= 1.0 or state in _SEEDING_STATES:
-            resolved = "completed"
-        else:
-            resolved = "active"
-        local = self._local_path(info) if info.content_path else None
-        return self._materialization(
-            state=resolved,
-            mount_healthy=healthy,
-            remote_storage=info.content_path or "",
-            workspace_path=str(local) if local is not None else "",
-        )
-
     async def discard_client_artifacts(self, handle: TaskHandle) -> bool:
         """Discard client-owned records once local cleanup is durable.
 
         For qBittorrent the "record" IS the live seeding session, so a completed
         torrent is retained on purpose and reported as success - there is nothing
         left that the attempt owns. An incomplete torrent has no seeding value, so
-        it is removed with its partial data (same rule as ``abort``). A FAILED
-        torrent reaches this without an ``abort`` first - the cleanup service only
-        aborts an ``active`` one - so the removal branch is load-bearing here."""
+        it is removed with its partial data (same rule as ``abort``)."""
         return await self._remove_unless_seeding(handle, action="discard")
 
-    async def list_completed_files(self, handle: TaskHandle) -> list[Path]:
-        info = await self._find(handle)
-        if (
-            info is None
-            or info.progress < 1.0
-            or not info.content_path
-            or info.state.lower() in _CHECKING_STATES | _FAILED_STATES
-        ):
-            return []
-        local = self._local_path(info)
-        return await asyncio.to_thread(self._enumerate_audio, local)
-
-    async def get_file_path(
-        self, handle: TaskHandle, remote_filename: str, size: int | None = None
-    ) -> Path | None:
-        files = await self.list_completed_files(handle)
-        basename = remote_filename.replace("\\", "/").rsplit("/", 1)[-1]
-        for path in files:
-            if path.name == basename:
-                return path
-        if size is not None:
-            for path in files:
-                try:
-                    if path.stat().st_size == size:
-                        return path
-                except OSError:
-                    continue
-        return None
-
-    async def diagnose_downloads_mount(self) -> MountDiagnosis:
-        try:
-            rows = await self._client.torrents_info(category=self._category)
-        except Exception:  # noqa: BLE001 - a diagnostic must never raise
-            return MountDiagnosis(supported=True)
-        completed = [r for r in rows if r.progress >= 1.0 and r.content_path]
-        if not completed:
-            return MountDiagnosis(supported=True, completed_downloads=0, mount_has_files=True)
-        sample = completed[: self._DIAGNOSIS_SAMPLE]
-        resolvable = 0
-        for info in sample:
-            local = self._local_path(info)
-            if await asyncio.to_thread(_path_has_file, local):
-                resolvable += 1
-        has_files = await asyncio.to_thread(self._mount_has_any_file)
-        client_dir = completed[0].save_path or None
-        return MountDiagnosis(
-            supported=True,
-            completed_downloads=len(completed),
-            mount_has_files=has_files,
-            resolvable_downloads=resolvable,
-            sampled_downloads=len(sample),
-            client_downloads_dir=client_dir,
-        )
-
     async def downloads_mount_healthy(self) -> bool:
-        """Whether DroppedNeedle's downloads MOUNT itself is usable (mirrors
-        ``SabnzbdDownloadClient.downloads_mount_healthy`` - see its docstring for
-        why only the mount root is checked, never the per-job folder)."""
+        """Whether the downloads MOUNT itself is usable; only the mount root is
+        checked, never the per-job folder."""
 
         def _ok() -> bool:
             try:
@@ -598,35 +512,9 @@ class QbittorrentDownloadClient:
 
     # --- internals --------------------------------------------------------------
 
-    def _materialization(
-        self,
-        *,
-        state: str,
-        mount_healthy: bool,
-        remote_storage: str = "",
-        workspace_path: str = "",
-    ) -> DownloadMaterialization:
-        """The ONLY construction point for this adapter's ``DownloadMaterialization``.
-
-        There is deliberately no ``file_paths`` parameter. The acquisition cleanup
-        journal unlinks every path reported in ``file_paths``, and a seeding
-        torrent's bytes are never the attempt's to remove - the import COPIES them
-        out and the torrent keeps seeding under its category. Leaving the field out
-        of the signature means a caller cannot reintroduce it one return-path at a
-        time; anyone who needs to must change this factory and read this note first.
-        ``workspace_path`` still carries the location as cleanup evidence."""
-        return DownloadMaterialization(
-            state=state,
-            remote_storage=remote_storage,
-            mount_root=str(self._mount),
-            workspace_path=workspace_path,
-            mount_healthy=mount_healthy,
-        )
-
     async def _remove_unless_seeding(self, handle: TaskHandle, *, action: str) -> bool:
-        """Shared body of ``abort``/``discard_client_artifacts`` (mirrors slskd's
-        ``_remove_transfer_records``): remove an incomplete torrent WITH its partial
-        data, never touch a completed one, and treat "already gone" as success."""
+        """Remove an incomplete torrent WITH its partial data, never touch a
+        completed one, and treat "already gone" as success."""
         info = await self._find(handle)
         if info is None:
             return True
@@ -639,15 +527,12 @@ class QbittorrentDownloadClient:
             return True
         return await self._client.delete_torrents(info.hash, delete_files=True)
 
-    async def _recover(self, request: EnqueueRequest, correlation_id: str) -> QbtTorrentInfo | None:
+    async def _recover(self, correlation_id: str) -> QbtTorrentInfo | None:
         return await self._find(TaskHandle(source=SOURCE, job_name=correlation_id))
 
     @staticmethod
-    def _handle(info: QbtTorrentInfo, correlation_id: str) -> TaskHandle:
-        return TaskHandle(
-            source=SOURCE,
-            job_name=correlation_id,
-        )
+    def _handle(correlation_id: str) -> TaskHandle:
+        return TaskHandle(source=SOURCE, job_name=correlation_id)
 
     async def _find(self, handle: TaskHandle) -> QbtTorrentInfo | None:
         if handle.job_name:
@@ -708,32 +593,6 @@ class QbittorrentDownloadClient:
                 elif entry.is_file() and entry.suffix.lower() in _AUDIO_SUFFIXES:
                     out.append(entry)
         return out
-
-    def _mount_has_any_file(self) -> bool:
-        try:
-            stack = [self._mount]
-            seen = 0
-            while stack:
-                for entry in stack.pop().iterdir():
-                    seen += 1
-                    if seen > 5000:
-                        return True
-                    if entry.is_file():
-                        return True
-                    if entry.is_dir():
-                        stack.append(entry)
-        except OSError:
-            return False
-        return False
-
-
-def _path_has_file(path: Path) -> bool:
-    try:
-        if path.is_file():
-            return True
-        return path.is_dir() and any(p.is_file() for p in path.iterdir())
-    except OSError:
-        return False
 
 
 def _supports_api_key(version: str) -> bool:
@@ -801,7 +660,13 @@ def _map_status(info: QbtTorrentInfo) -> DownloadTaskStatus:
 
 
 class TorrentPlugin(QbittorrentDownloadClient):
-    """Prowlarr or direct Torznab search, qBittorrent transfer, isolated import copies."""
+    """Prowlarr or direct Torznab search, qBittorrent transfer, isolated import copies.
+
+    The host imports only what ``inspect_materialization`` reports, and only from
+    the plugin's data folder or its ``downloads_dir`` setting. Torrent payloads
+    stay where qBittorrent seeds them: a finished torrent's audio is copied into a
+    per-task folder under ``downloads_dir`` first, and only those copies are ever
+    reported, so the host may move, retag or delete them freely."""
 
     def __init__(self, context):
         self.ctx = context
@@ -809,12 +674,15 @@ class TorrentPlugin(QbittorrentDownloadClient):
         self._validated = None
         # Last good status per job, replayed while qBittorrent is briefly unreachable.
         self._last_status = {}
+        # Background staging copies per job folder, and their failures in a row.
+        self._staging = {}
+        self._staging_failures = {}
         self._refresh()
 
     def _refresh(self):
         settings = self.ctx.settings
         url = settings.get("qbittorrent_url", "").strip().rstrip("/")
-        key = _secret(settings.get("qbittorrent_api_key", ""))
+        key = settings.get("qbittorrent_api_key", "").strip()
         QbittorrentDownloadClient.__init__(
             self,
             QbittorrentClient(self.ctx.http, url, key),
@@ -823,7 +691,7 @@ class TorrentPlugin(QbittorrentDownloadClient):
             Path(settings.get("downloads_path", "") or "."),
             category=settings.get("category", "").strip() or "droppedneedle",
         )
-        self._stage = Path(settings.get("staging_path", "") or ".")
+        self._stage = Path(settings.get("downloads_dir", "").strip() or ".")
 
     def _validate(self):
         settings = dict(self.ctx.settings)
@@ -832,35 +700,44 @@ class TorrentPlugin(QbittorrentDownloadClient):
         if snapshot == self._validated:
             return
         self._refresh()
-        for key in ("qbittorrent_url", "qbittorrent_api_key", "downloads_path", "staging_path"):
-            if not settings.get(key, "").strip():
-                raise ValueError(f"Configure {key}")
+        for key in ("qbittorrent_url", "qbittorrent_api_key", "downloads_path", "downloads_dir"):
+            if not str(settings.get(key, "")).strip():
+                raise ConfigError(f"Configure {key}")
+        for key in ("qbittorrent_api_key", "prowlarr_api_key", "torznab_api_key"):
+            _secret(settings.get(key, ""))
         _http_url(self._url)
         if not self._mount.is_absolute() or not self._stage.is_absolute():
-            raise ValueError("Downloads and staging paths must be absolute")
+            raise ConfigError("downloads_path and downloads_dir must be absolute paths")
         mount, stage = self._mount.resolve(), self._stage.resolve()
         if stage.is_relative_to(mount) or mount.is_relative_to(stage):
-            raise ValueError("Staging and downloads paths must be separate, non-nested directories")
+            raise ConfigError("downloads_dir and downloads_path must be separate, non-nested")
         backend = settings.get("search_backend", "").strip() or "prowlarr"
         if backend not in ("prowlarr", "torznab"):
-            raise ValueError("search_backend must be prowlarr or torznab")
+            raise ConfigError("search_backend must be prowlarr or torznab")
         for suffix in ("url", "api_key"):
             if not settings.get(f"{backend}_{suffix}", "").strip():
-                raise ValueError(f"Configure {backend}_{suffix}")
+                raise ConfigError(f"Configure {backend}_{suffix}")
         _http_url(settings[f"{backend}_url"])
         self._categories()
         self._validated = snapshot
 
+    def _validate_for_task(self):
+        """``_validate`` for download calls: a settings problem is this machine's,
+        never the release's."""
+        try:
+            self._validate()
+        except (ValueError, OSError) as exc:
+            raise DownloadFailure(f"Torrent plugin settings: {exc}", fault="local") from exc
+
     def _categories(self):
         raw = self.ctx.settings.get("categories", "").strip() or "3000"
-        values = [int(x.strip()) for x in raw.split(",")]
+        try:
+            values = [int(x.strip()) for x in raw.split(",")]
+        except ValueError:
+            raise ConfigError("categories must be comma-separated numeric IDs") from None
         if not values or any(x <= 0 for x in values):
-            raise ValueError("Categories must be positive comma-separated IDs")
+            raise ConfigError("categories must be positive comma-separated IDs")
         return values
-
-    @property
-    def indexer_name(self):
-        return SOURCE
 
     def is_configured(self):
         try:
@@ -876,7 +753,7 @@ class TorrentPlugin(QbittorrentDownloadClient):
             if status.status != "ok":
                 return status
             if not await self.downloads_mount_healthy():
-                return ServiceStatus(status="error", message="Downloads mount is not readable")
+                return ServiceStatus(status="error", message="downloads_path is not readable")
             await asyncio.to_thread(self._check_staging)
             if self.ctx.settings.get("search_backend", "prowlarr") == "torznab":
                 await self._torznab("", 15.0, caps=True)
@@ -885,12 +762,14 @@ class TorrentPlugin(QbittorrentDownloadClient):
             return ServiceStatus(
                 status="ok",
                 version=status.version,
-                message="Torrent indexer, qBittorrent, and mounts are ready",
+                message="Torrent indexer, qBittorrent, and folders are ready",
             )
+        except ConfigError as exc:
+            return ServiceStatus(status="error", message=str(exc))
         except Exception:  # noqa: BLE001 - health must never expose credentials
             return ServiceStatus(
                 status="error",
-                message="Check plugin settings, service connectivity, and mount permissions",
+                message="Check plugin settings, service connectivity, and folder permissions",
             )
 
     def _check_staging(self):
@@ -904,6 +783,8 @@ class TorrentPlugin(QbittorrentDownloadClient):
             self.ctx.settings["prowlarr_url"].strip(),
             _secret(self.ctx.settings["prowlarr_api_key"]),
         )
+
+    # --- indexer ----------------------------------------------------------------
 
     async def search_album(
         self, artist_name, album_title, year=None, track_count=None, *, timeout=30.0
@@ -936,7 +817,7 @@ class TorrentPlugin(QbittorrentDownloadClient):
                         else "",
                         "magnet_url": r.magnet_url,
                         "info_hash": r.info_hash,
-                        "categories": [c.id for c in r.categories],
+                        "categories": r.category_ids,
                     }
                     for r in hits
                     if r.protocol.lower() == "torrent"
@@ -965,7 +846,7 @@ class TorrentPlugin(QbittorrentDownloadClient):
             if identity in seen:
                 continue
             seen.add(identity)
-            score = PluginScoringHelper().album_match(artist, title, row["title"])
+            score = self.ctx.scoring.album_match(artist, title, row["title"])
             # Unknown seeder counts require manual selection with the default host thresholds.
             if row["seeders"] is None:
                 score = min(score, 0.69)
@@ -995,17 +876,12 @@ class TorrentPlugin(QbittorrentDownloadClient):
             params.update(
                 q=query, cat=",".join(map(str, self._categories())), extended="1", limit="100"
             )
-        # Bound bytes before XML parsing, disable redirects and reject DTD/entities.
-        async with self.ctx.http.stream(
-            "GET", url, params=params, timeout=timeout, follow_redirects=False
-        ) as response:
-            if response.status_code != 200:
-                raise RuntimeError(f"Torznab HTTP {response.status_code}")
-            raw = bytearray()
-            async for chunk in response.aiter_bytes():
-                raw.extend(chunk)
-                if len(raw) > 8 * 1024 * 1024:
-                    raise ValueError("Torznab response exceeds 8 MiB")
+        response = await self.ctx.http.get(url, params=params, timeout=timeout)
+        if response.status_code != 200:
+            raise RuntimeError(f"Torznab HTTP {response.status_code}")
+        raw = response.content
+        if len(raw) > 8 * 1024 * 1024:
+            raise ValueError("Torznab response exceeds 8 MiB")
         # Reject non-UTF-8 XML (including UTF-16 entity-declaration bypasses).
         xml = bytes(raw).decode("utf-8-sig")
         if "\x00" in xml or re.search(r"<!\s*(DOCTYPE|ENTITY)", xml, re.IGNORECASE):
@@ -1052,31 +928,40 @@ class TorrentPlugin(QbittorrentDownloadClient):
             )
         return rows
 
+    # --- download client --------------------------------------------------------
+
     async def enqueue(self, request):
-        self._validate()
-        payload = json.loads(request.payload)
-        if not isinstance(payload, dict):
-            raise TypeError("Invalid torrent payload")
-        for key in ("download_url", "magnet_url"):
-            value = payload.get(key, "")
-            if not isinstance(value, str) or any(c in value for c in "\r\n"):
-                raise ValueError("Invalid torrent URL")
-            if value:
-                if key == "download_url":
-                    _http_url(value)
-                elif not value.startswith("magnet:?"):
-                    raise ValueError("Invalid magnet URL")
-        tag = request.job_name or f"droppedneedle-{request.task_id}"
-        if not re.fullmatch(r"droppedneedle-[A-Za-z0-9_-]+", tag):
-            raise ValueError("Invalid task correlation tag")
-        download = payload.get("download_url", "")
-        if _KEY_PLACEHOLDER in download:
-            payload["download_url"] = download.replace(
-                _KEY_PLACEHOLDER, self._indexer_key(download)
-            )
-            request = msgspec.structs.replace(request, payload=json.dumps(payload))
-        async with self._locks.setdefault("enqueue:" + tag, asyncio.Lock()):
-            return await super().enqueue(request)
+        self._validate_for_task()
+        try:
+            payload = json.loads(request.payload)
+            if not isinstance(payload, dict):
+                raise TypeError("Invalid torrent payload")
+            for key in ("download_url", "magnet_url"):
+                value = payload.get(key, "")
+                if not isinstance(value, str) or any(c in value for c in "\r\n"):
+                    raise ValueError("Invalid torrent URL")
+                if value:
+                    if key == "download_url":
+                        _http_url(value)
+                    elif not value.startswith("magnet:?"):
+                        raise ValueError("Invalid magnet URL")
+            tag = request.job_name or f"droppedneedle-{request.task_id}"
+            if not re.fullmatch(r"droppedneedle-[A-Za-z0-9_-]+", tag):
+                raise ValueError("Invalid task correlation tag")
+            download = payload.get("download_url", "")
+            if _KEY_PLACEHOLDER in download:
+                payload["download_url"] = download.replace(
+                    _KEY_PLACEHOLDER, self._indexer_key(download)
+                )
+                request = dataclasses.replace(request, payload=json.dumps(payload))
+        except (TypeError, ValueError) as exc:
+            # A payload this plugin cannot use is the release's problem, not ours.
+            raise DownloadFailure(str(exc), fault="source") from exc
+        try:
+            async with self._locks.setdefault("enqueue:" + tag, asyncio.Lock()):
+                return await super().enqueue(request)
+        except QbittorrentApiError as exc:
+            raise DownloadFailure(str(exc), fault=exc.fault) from exc
 
     def _indexer_key(self, url):
         """The configured key for the indexer that issued ``url``; never another host."""
@@ -1088,20 +973,31 @@ class TorrentPlugin(QbittorrentDownloadClient):
         raise ValueError("Grab link does not belong to a configured indexer")
 
     async def get_status(self, handle):
-        self._validate()
+        self._validate_for_task()
+        job = self._job_dir(handle)
+        # Staged copies survive the torrent being removed or rechecked later.
+        staged = await asyncio.to_thread(self._read_manifest, job)
+        if staged is not None:
+            return _staged_status(staged)
         try:
-            status = await super().get_status(handle)
+            info = await self._find(handle)
         except QbittorrentApiError as exc:
-            # The host only pauses for slskd outages; a raise here fails the task and
-            # the cleanup journal then deletes the partial torrent. Report no active
-            # transfer instead, so the host's queued timeout stays the backstop.
+            # A raise here fails the task and moves on to the next release. Report no
+            # active transfer instead, so the host's queued timeout stays the backstop.
             if exc.auth:
-                raise
+                raise DownloadFailure(str(exc), fault="local") from exc
             logger.warning("qbittorrent unavailable while polling %s: %s", handle.job_name, exc)
             last = self._last_status.get(handle.job_name)
             if last is None:
                 return DownloadTaskStatus(task_id="", status="queued", matched_transfers=1)
-            return msgspec.structs.replace(last, has_active_transfer=False)
+            return dataclasses.replace(last, has_active_transfer=False)
+        if info is None:
+            # Not visible yet (just-added) or removed out-of-band.
+            return DownloadTaskStatus(task_id="", status="queued", matched_transfers=0)
+        status = _map_status(info)
+        if status.status == "completed":
+            self._last_status.pop(handle.job_name, None)
+            return await self._staging_status(job, info, status)
         if status.status in ("queued", "downloading", "processing") and status.matched_transfers:
             self._last_status.pop(handle.job_name, None)
             self._last_status[handle.job_name] = status
@@ -1111,8 +1007,53 @@ class TorrentPlugin(QbittorrentDownloadClient):
             self._last_status.pop(handle.job_name, None)
         return status
 
+    async def _staging_status(self, job, info, finished):
+        """A finished torrent counts as completed only once its copies are staged.
+
+        Copying runs in the background (an album from the SSD tier to the HDD can
+        outlast the host's 30 s poll limit), so polls in between report
+        ``processing`` with an active transfer, which keeps the host's stall
+        timer from firing."""
+        key = str(job)
+        task = self._staging.get(key)
+        if task is None:
+            sources = await asyncio.to_thread(self._enumerate_audio, self._local_path(info))
+            if not sources:
+                return DownloadTaskStatus(
+                    task_id="",
+                    status="failed",
+                    error="The finished torrent holds no audio files",
+                    bytes_total=finished.bytes_total,
+                    matched_transfers=1,
+                )
+            task = asyncio.create_task(self._run_staging(job, sources))
+            self._staging[key] = task
+        if task.done():
+            self._staging.pop(key, None)
+            error = None if task.cancelled() else task.exception()
+            if error is None and not task.cancelled():
+                self._staging_failures.pop(key, None)
+                return _staged_status(task.result())
+            failures = self._staging_failures.get(key, 0) + 1
+            self._staging_failures[key] = failures
+            logger.warning(
+                "staging %s failed (%d/%d): %s", job.name, failures, _STAGING_ATTEMPTS, error
+            )
+            if failures >= _STAGING_ATTEMPTS:
+                self._staging_failures.pop(key, None)
+                raise DownloadFailure(
+                    f"Could not copy the finished torrent for import: {error}", fault="local"
+                )
+        return dataclasses.replace(
+            finished, status="processing", has_active_transfer=True, files_completed=0
+        )
+
+    async def _run_staging(self, job, sources):
+        async with self._locks.setdefault(str(job), asyncio.Lock()):
+            return await asyncio.to_thread(self._stage_files, job, sources)
+
     async def abort(self, handle):
-        self._validate()
+        self._validate_for_task()
         # Only category + exact task-tag owned torrents can be removed by the base client.
         return await super().abort(handle)
 
@@ -1120,31 +1061,12 @@ class TorrentPlugin(QbittorrentDownloadClient):
         if not handle.job_name:
             raise ValueError("Missing durable torrent correlation tag")
         name = hashlib.sha256(handle.job_name.encode()).hexdigest()
-        root = self._stage.resolve()
-        job = root / name
+        # The configured path, not its real path: the host confines reported files
+        # to the downloads_dir it reads from the same setting.
+        job = self._stage / name
         if job.is_symlink():
             raise ValueError("Staging job cannot be a symlink")
         return job
-
-    async def list_completed_files(self, handle):
-        self._validate()
-        job = self._job_dir(handle)
-        lock = self._locks.setdefault(str(job), asyncio.Lock())
-        async with lock:
-            # Completed staging survives the torrent being removed or rechecked later.
-            staged = await asyncio.to_thread(self._read_manifest, job)
-            if staged is not None:
-                return staged
-            sources = await super().list_completed_files(handle)
-            if not sources:
-                return []
-            task = asyncio.create_task(asyncio.to_thread(self._stage_files, job, sources))
-            try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                # Do not let cleanup race a still-running filesystem copy.
-                await task
-                raise
 
     @staticmethod
     def _read_manifest(job):
@@ -1191,38 +1113,59 @@ class TorrentPlugin(QbittorrentDownloadClient):
         os.replace(tmp_marker, job / ".ready.json")
         return [job / name for name in names]
 
-    async def get_file_path(self, handle, remote_filename, size=None):
-        files = await self.list_completed_files(handle)
-        matches = [p for p in files if p.name == Path(remote_filename).name]
-        return matches[0] if len(matches) == 1 else None
-
     async def inspect_materialization(self, handle):
+        """Current state, with the staged copies as the only files reported.
+
+        ``completed`` only once the copies are staged; a torrent qBittorrent has
+        finished but this plugin has not copied yet is still ``active``. The
+        torrent payload is never reported: the host may delete what it imports."""
         self._validate()
-        evidence = await super().inspect_materialization(handle)
         job = self._job_dir(handle)
-        # No file_paths: the v2.15 cleanup journal only unlinks fingerprinted
-        # soulseek paths and parks any other source's paths in needs_attention.
-        # Torrent bytes are never reported; discard_client_artifacts removes
-        # the staging job directory itself.
+        healthy = await self._folders_healthy()
+        staged = await asyncio.to_thread(self._read_manifest, job)
+        if staged is not None:
+            return DownloadMaterialization(
+                state="completed",
+                mount_root=str(self._stage),
+                file_paths=[str(path) for path in staged],
+                mount_healthy=healthy,
+            )
+        info = await self._find(handle)
+        if info is None:
+            state = "missing"
+        elif info.state.lower() in _FAILED_STATES:
+            state = "failed"
+        else:
+            state = "active"
         return DownloadMaterialization(
-            state=evidence.state,
-            mount_root=str(self._stage.resolve()),
-            workspace_path=str(job),
-            mount_healthy=evidence.mount_healthy,
+            state=state, mount_root=str(self._stage), mount_healthy=healthy
         )
+
+    async def _folders_healthy(self):
+        if not await self.downloads_mount_healthy():
+            return False
+        return await asyncio.to_thread(self._stage.is_dir)
 
     async def discard_client_artifacts(self, handle):
         self._validate()
+        job = self._job_dir(handle)
         result = await super().discard_client_artifacts(handle)
         if result:
-            job = self._job_dir(handle)
             async with self._locks.setdefault(str(job), asyncio.Lock()):
                 await asyncio.to_thread(shutil.rmtree, job, True)
         return result
 
-    async def diagnose_downloads_mount(self):
-        self._validate()
-        return await super().diagnose_downloads_mount()
+
+def _staged_status(staged):
+    return DownloadTaskStatus(
+        task_id="",
+        status="completed",
+        files_total=len(staged),
+        files_completed=len(staged),
+        progress_percent=100.0,
+        succeeded_filenames=[path.name for path in staged],
+        matched_transfers=1,
+    )
 
 
 def _http_url(value):
@@ -1233,7 +1176,7 @@ def _http_url(value):
         or parsed.username
         or parsed.password
     ):
-        raise ValueError("Expected an HTTP(S) service URL without embedded credentials")
+        raise ConfigError("Expected an HTTP(S) service URL without embedded credentials")
 
 
 def _origin(url):
@@ -1263,6 +1206,13 @@ def _number(value, default=None):
         return default
 
 
+def _decimal(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _quality(title, categories):
     if re.search(r"\b(flac|alac|lossless)\b", title, re.IGNORECASE) or 3040 in categories:
         return "lossless"
@@ -1275,17 +1225,9 @@ def _quality(title, categories):
 
 
 def _secret(value):
-    """Accept the fork's Fernet ciphertext without writing plaintext settings.
-
-    v2.15.0 masks secret fields but does not decrypt/encrypt plugin settings.
-    The host initializes its crypto key before loading plugins.
-    """
-    value = value.strip()
+    """Secrets arrive decrypted from the host. A value still in the old fork's
+    Fernet form cannot be used any more: ask for it to be typed again."""
+    value = (value or "").strip()
     if value.startswith("gAAAA"):
-        from infrastructure.crypto import decrypt
-
-        plaintext, legacy = decrypt(value)
-        if legacy:
-            raise ValueError("Plugin credential cannot be decrypted with this installation key")
-        return plaintext.strip()
+        raise ConfigError("An API key is still encrypted from the fork migration; type it again")
     return value
