@@ -1,0 +1,36 @@
+name: Bug report
+description: Something the plugin does wrong
+labels: [bug]
+body:
+  - type: input
+    id: droppedneedle
+    attributes:
+      label: DroppedNeedle version
+      placeholder: v3.4.0
+    validations:
+      required: true
+  - type: input
+    id: plugin
+    attributes:
+      label: Plugin version
+      description: Shown on the plugin card in Settings > Plugins.
+      placeholder: 1.0.0
+    validations:
+      required: true
+  - type: input
+    id: qbittorrent
+    attributes:
+      label: qBittorrent version and search backend
+      placeholder: qBittorrent 5.2.1, Prowlarr
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Server log lines tagged plugin=prowlarr-qbittorrent
+      description: Remove API keys, magnet links and tracker URLs first.
+      render: text
