@@ -75,6 +75,6 @@ CI (`.github/workflows/test.yml`) runs the tests and ruff on Python 3.11 against
 
 ## Releasing
 
-Bump `version` in `plugin.toml`, merge, then push a matching tag (`git tag v1.2.3 && git push origin v1.2.3`). `.github/workflows/release.yml` refuses a tag that disagrees with `plugin.toml`, runs the tests, and publishes the GitHub release that DroppedNeedle installs and updates from. `.gitattributes` keeps tests and CI files out of the installed folder.
+Move the **Unreleased** entries in `CHANGELOG.md` into a new `## [1.2.3] - YYYY-MM-DD` section (with its link at the bottom), bump `version` in `plugin.toml`, merge, then push a matching tag (`git tag -a v1.2.3 -m v1.2.3 && git push origin v1.2.3`). `.github/workflows/release.yml` refuses a tag that disagrees with `plugin.toml` or has no valid changelog section, runs the tests, and publishes the GitHub release, titled with the tag, with that section as its notes. Preview them with `python3 .github/scripts/release_notes.py 1.2.3`. `.gitattributes` keeps tests and CI files out of the installed folder.
 
 AGPL-3.0-only; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
