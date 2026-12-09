@@ -332,20 +332,37 @@ class ProwlarrClient:
         *,
         limit: int = 100,
         timeout: float = 30.0,
+        indexer_ids: list[int] | None = None,
     ) -> list[ProwlarrSearchResult]:
         """``GET /api/v1/search`` - Prowlarr's aggregate search across all its
-        enabled indexers. ``type=search`` (free-text) is the reliable baseline:
-        Prowlarr maps it onto each indexer's best-supported mode itself."""
+        enabled indexers, or only ``indexer_ids`` when given. ``type=search``
+        (free-text) is the reliable baseline: Prowlarr maps it onto each
+        indexer's best-supported mode itself."""
         params: list[tuple[str, str]] = [
             ("query", query),
             ("type", "search"),
             ("limit", str(limit)),
         ]
         params.extend(("categories", str(c)) for c in categories)
+        params.extend(("indexerIds", str(i)) for i in indexer_ids or [])
         data = await self._get_json("search", params=params, timeout=timeout)
         if not isinstance(data, list):
             return []
         return [_convert(ProwlarrSearchResult, row, camel=True) for row in data]
+
+    async def torrent_indexer_ids(self, *, timeout: float = 10.0) -> list[int]:
+        """``GET /api/v1/indexer`` - the enabled torrent indexers' ids."""
+        data = await self._get_json("indexer", timeout=timeout)
+        if not isinstance(data, list):
+            return []
+        return [
+            row["id"]
+            for row in data
+            if isinstance(row, dict)
+            and row.get("enable")
+            and str(row.get("protocol", "")).lower() == "torrent"
+            and isinstance(row.get("id"), int)
+        ]
 
     async def _get_json(
         self,
@@ -394,6 +411,12 @@ _WAITING_STATES = {"metadl", "stalleddl", "queueddl", "pauseddl", "stoppeddl", "
 _CHECKING_STATES = {"checkingdl", "checkingup", "checkingresumedata", "moving"}
 # Post-completion (seeding/idle) states - the download itself is done.
 _SEEDING_STATES = {"uploading", "stalledup", "queuedup", "pausedup", "stoppedup", "forcedup"}
+
+# Share of the host's search deadline each Prowlarr indexer gets; the rest
+# covers building the results.
+_INDEXER_BUDGET_SHARE = 0.8
+# How long the enabled-indexer list is reused before Prowlarr is asked again.
+_INDEXER_CACHE_SECONDS = 300.0
 
 # How many correlation polls to give a just-added torrent before the add is declared
 # failed (magnet resolution can take a few seconds before the row appears).
@@ -677,6 +700,8 @@ class TorrentPlugin(QbittorrentDownloadClient):
         # Background staging copies per job folder, and their failures in a row.
         self._staging = {}
         self._staging_failures = {}
+        # (prowlarr_url, expiry, ids) of the enabled torrent indexers.
+        self._indexer_ids = None
         self._refresh()
 
     def _refresh(self):
@@ -786,6 +811,68 @@ class TorrentPlugin(QbittorrentDownloadClient):
 
     # --- indexer ----------------------------------------------------------------
 
+    async def _prowlarr_search(self, client, query, timeout):
+        """Search each enabled torrent indexer on its own; keep what answers in time.
+
+        Prowlarr's aggregate search answers only when its slowest indexer does, so
+        one indexer stuck behind a Cloudflare error made the host's deadline expire
+        and lose every result. Each indexer now gets most of the deadline, and the
+        ones that miss it are left out."""
+        categories = self._categories()
+        budget = timeout * _INDEXER_BUDGET_SHARE
+        ids = await self._torrent_indexer_ids(client, min(10.0, budget / 2))
+        if len(ids) < 2:
+            return await client.search(query, categories, timeout=budget)
+        tasks = {
+            asyncio.create_task(
+                client.search(query, categories, indexer_ids=[i], timeout=budget)
+            ): i
+            for i in ids
+        }
+        done, pending = await asyncio.wait(tasks, timeout=budget)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+            logger.warning(
+                "Prowlarr indexers %s did not answer within %.0f s; using the others",
+                sorted(tasks[t] for t in pending),
+                budget,
+            )
+        hits, errors = [], []
+        for task in done:
+            exc = task.exception()
+            if exc is None:
+                hits.extend(task.result())
+            else:
+                errors.append(exc)
+        for exc in errors:
+            if isinstance(exc, ProwlarrApiError) and exc.auth:
+                raise exc
+        if errors and len(errors) == len(tasks):
+            raise errors[0]
+        if errors:
+            logger.warning("%d Prowlarr indexer searches failed; using the others", len(errors))
+        # Each indexer returns up to the limit; keep the best-seeded when trimming.
+        hits.sort(key=lambda r: r.seeders or 0, reverse=True)
+        return hits
+
+    async def _torrent_indexer_ids(self, client, timeout):
+        """Enabled torrent indexers, cached briefly; empty means "search them all at once"."""
+        key = self.ctx.settings.get("prowlarr_url", "").strip()
+        now = asyncio.get_running_loop().time()
+        cached = self._indexer_ids
+        if cached and cached[0] == key and cached[1] > now:
+            return cached[2]
+        try:
+            ids = await client.torrent_indexer_ids(timeout=timeout)
+        except ProwlarrApiError as exc:
+            if exc.auth:
+                raise
+            return []
+        self._indexer_ids = (key, now + _INDEXER_CACHE_SECONDS, ids)
+        return ids
+
     async def search_album(
         self, artist_name, album_title, year=None, track_count=None, *, timeout=30.0
     ):
@@ -806,7 +893,7 @@ class TorrentPlugin(QbittorrentDownloadClient):
                 rows = await self._torznab(query, timeout)
             else:
                 client = self._prowlarr()
-                hits = await client.search(query, self._categories(), timeout=timeout)
+                hits = await self._prowlarr_search(client, query, timeout)
                 rows = [
                     {
                         "title": r.title,
