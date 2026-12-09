@@ -7,6 +7,10 @@ leaving out empty ones: Upgrade notes, Added, Changed, Fixed, Removed.
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-09
+
+Requires DroppedNeedle v3 (plugin API 2).
+
 ### Fixed
 
 - A slow Prowlarr indexer no longer loses every search result. Each enabled
@@ -74,7 +78,8 @@ Requires DroppedNeedle v2.13 or later (plugin API 1).
 - `prepare_migration.py` carries the fork's encrypted API keys into the
   plugin's settings.
 
-[Unreleased]: https://github.com/alphyriver/droppedneedle-torrent-plugin/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/alphyriver/droppedneedle-torrent-plugin/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/alphyriver/droppedneedle-torrent-plugin/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/alphyriver/droppedneedle-torrent-plugin/compare/v0.2.0...v1.0.0
 [0.2.0]: https://github.com/alphyriver/droppedneedle-torrent-plugin/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/alphyriver/droppedneedle-torrent-plugin/commits/v0.1.0
