@@ -52,6 +52,14 @@ class Wire:
         self.xml = b"<rss><channel/></rss>"
         self.version = "v5.2.0"
         self.qbt_down = False
+        # Prowlarr's indexer list. Empty: the plugin searches them all at once.
+        self.indexers = []
+        self.indexer_list_calls = 0
+        # Per-indexer search answers: rows, an HTTP status, or no answer at all.
+        self.indexer_rows = {}
+        self.indexer_status = {}
+        self.slow_indexers = set()
+        self.searched_indexers = []
 
     def __call__(self, method, url, params, headers, data):
         parts = urlsplit(url)
@@ -94,7 +102,16 @@ class Wire:
             assert headers["X-Api-Key"] == "prowlarr-key"
             if parts.path.endswith("/system/status"):
                 return reply(200, {}, json.dumps({"version": "2.0"}).encode(), url)
+            if parts.path.endswith("/indexer"):
+                self.indexer_list_calls += 1
+                return reply(200, {}, json.dumps(self.indexers).encode(), url)
             assert query["categories"] == ["3000"]
+            if "indexerIds" in query:
+                (indexer,) = (int(i) for i in query["indexerIds"])
+                self.searched_indexers.append(indexer)
+                status = self.indexer_status.get(indexer, 200)
+                body = self.indexer_rows.get(indexer, []) if status == 200 else {}
+                return reply(status, {}, json.dumps(body).encode(), url)
             return reply(200, {}, json.dumps(self.search_rows).encode(), url)
         if parts.hostname == "torznab":
             return reply(200, {}, self.xml, url)
@@ -119,6 +136,9 @@ class FakeHttp:
         content=None,
         timeout=30.0,
     ):
+        indexers = _query(params).get("indexerIds", [])
+        if any(int(i) in self._wire.slow_indexers for i in indexers):
+            await asyncio.sleep(60)
         return self._wire(method, url, params, headers or {}, data)
 
     async def get(self, url, **kwargs):
@@ -390,6 +410,73 @@ async def test_search_filters_and_deduplicates(setup):
     results = await factory().search_album("Artist", "Album")
     assert len(results) == 2
     assert results[1].plugin.score <= 0.69
+
+
+def _indexer_wire(wire):
+    """Two enabled torrent indexers, one disabled and one usenet; each answers
+    with a release named after it."""
+    row = wire.search_rows[0]
+    wire.indexers = [
+        {"id": 1, "enable": True, "protocol": "torrent"},
+        {"id": 2, "enable": True, "protocol": "torrent"},
+        {"id": 3, "enable": False, "protocol": "torrent"},
+        {"id": 4, "enable": True, "protocol": "usenet"},
+    ]
+    wire.indexer_rows = {
+        i: [dict(row, title=f"Artist - Album {i}", infoHash=f"h{i}", seeders=i)] for i in (1, 2)
+    }
+
+
+async def test_slow_indexer_does_not_cost_the_others(setup):
+    factory, wire, _ = setup
+    _indexer_wire(wire)
+    wire.slow_indexers = {2}
+    results = await factory().search_album("Artist", "Album", timeout=0.5)
+    assert [r.plugin.title for r in results] == ["Artist - Album 1"]
+    assert sorted(wire.searched_indexers) == [1]
+
+
+async def test_each_enabled_torrent_indexer_is_searched(setup):
+    factory, wire, _ = setup
+    _indexer_wire(wire)
+    results = await factory().search_album("Artist", "Album")
+    # Best-seeded first, disabled and usenet indexers never asked.
+    assert [r.plugin.title for r in results] == ["Artist - Album 2", "Artist - Album 1"]
+    assert sorted(wire.searched_indexers) == [1, 2]
+
+
+async def test_failing_indexer_is_left_out(setup):
+    factory, wire, _ = setup
+    _indexer_wire(wire)
+    wire.indexer_status = {2: 400}
+    results = await factory().search_album("Artist", "Album")
+    assert [r.plugin.title for r in results] == ["Artist - Album 1"]
+
+
+async def test_every_indexer_failing_is_still_an_error(setup):
+    factory, wire, _ = setup
+    _indexer_wire(wire)
+    wire.indexer_status = {1: 400, 2: 400}
+    with pytest.raises(p.ProwlarrApiError):
+        await factory().search_album("Artist", "Album")
+
+
+async def test_rejected_key_fails_the_search(setup):
+    factory, wire, _ = setup
+    _indexer_wire(wire)
+    wire.indexer_status = {2: 401}
+    with pytest.raises(p.ProwlarrApiError) as caught:
+        await factory().search_album("Artist", "Album")
+    assert caught.value.auth
+
+
+async def test_indexer_list_is_reused(setup):
+    factory, wire, _ = setup
+    _indexer_wire(wire)
+    instance = factory()
+    await instance.search_album("Artist", "Album")
+    await instance.search_album("Artist", "Other")
+    assert wire.indexer_list_calls == 1
 
 
 async def test_search_results_serialize_for_the_host(setup):

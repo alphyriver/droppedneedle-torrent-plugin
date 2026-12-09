@@ -7,6 +7,14 @@ leaving out empty ones: Upgrade notes, Added, Changed, Fixed, Removed.
 
 ## [Unreleased]
 
+### Fixed
+
+- A slow Prowlarr indexer no longer loses every search result. Each enabled
+  torrent indexer is searched on its own, with most of DroppedNeedle's search
+  deadline, and indexers that miss it are left out with a warning instead of
+  failing the whole search. The enabled-indexer list is cached for five
+  minutes.
+
 ## [1.0.0] - 2026-12-07
 
 Requires DroppedNeedle v3 (plugin API 2).
